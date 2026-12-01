@@ -137,7 +137,9 @@ class ManyAgentsLM(LM):
             context, generation = request.args
             from lm_eval.models.utils import normalize_gen_kwargs
 
-            generation = normalize_gen_kwargs(generation, 256)
+            generation = normalize_gen_kwargs(
+                generation, config.get("max_new_tokens", 256)
+            )
             until = generation.pop("until") or []
             config.update(
                 prompt=context,
@@ -337,8 +339,8 @@ def run_lm_eval(
     lm = ManyAgentsLM(adapter_name, adapter_config, output_dir=output_dir)
     tracker = EvaluationTracker(output_path=str(output_dir / "lm_eval"))
     with tempfile.TemporaryDirectory(prefix="manyagents-task-") as task_dir:
-        if include_path is None:
-            bundled = Path(__file__).parent / "configs/lm_eval_tasks"
+        bundled = Path(__file__).parent / "configs/lm_eval_tasks"
+        if include_path is None or Path(include_path).resolve() == bundled.resolve():
             task_yaml = (
                 (bundled / "wiring.yaml")
                 .read_text()

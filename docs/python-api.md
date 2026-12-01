@@ -96,7 +96,8 @@ nonfinite tensors and tensors with fewer than two reasoning steps.
 Use a fresh output directory for each evaluation.
 
 The adapter receives the complete lm-eval context as its prompt.
-`max_gen_toks` maps to `max_new_tokens`, and `temperature` overrides the adapter
+If a task omits its token limit, the bridge uses configured `max_new_tokens`,
+or 256 when that is absent. Explicit task `max_gen_toks` maps to `max_new_tokens`, and `temperature` overrides the adapter
 setting. Stop strings truncate the scored response at the earliest occurrence.
 Collected records preserve the raw response, adapter metadata, and artifact paths.
 The trace retains the adapter's complete response and captured states; its judge
@@ -184,3 +185,61 @@ uv run --no-sync python scripts/lm_eval_parity.py --model sshleifer/tiny-gpt2 --
 This offline script uses the same loaded weights, dtype, tokenizer, and device
 for both paths. It prints each document's text equality and scores and exits
 nonzero if either differs. `--apply-chat-template` tests chat formatting.
+
+### Diffusion LMs
+
+The `dllm` adapter decodes a masked diffusion language model through Transformers.
+It uses the complete prompt verbatim and appends `max_new_tokens` mask tokens.
+The default `confidence` sampler fills the most confident remaining positions
+on each pass. It forbids the mask token as a prediction and preserves the prompt.
+A converted autoregressive model uses `model_class=causal,shift=true` by default.
+Use `model_class=masked,shift=false` for a masked model that predicts at the same
+position. `model_class=auto` supports remote implementations that return logits.
+Set `trust_remote_code=true` only when the checkpoint needs its custom code.
+
+On a laptop or compute node with the model and GSM8K data available, replace
+`<path>` and `<dir>` with the model path and a fresh output directory:
+
+```bash
+uv run --no-sync python -m manyagents.lm_eval_bridge run --model manyagents --model_args adapter=dllm,model=<path>,steps=8,max_new_tokens=256 --tasks gsm8k --log_samples --output_path <dir>
+```
+
+The command writes native lm-eval outputs. Use `run_lm_eval("dllm", config, ...)`
+to also write `summary.json` and judged traces. Add `capture_hidden_states=True`
+and select segmentation that yields at least two steps for shared trace validation.
+A single final forward captures states after all masks are filled. With `shift=True`,
+position i uses the state at i-1; otherwise it uses the state at i. The existing
+segmentation, pooling, and trace assembly helpers process these states. Stops
+truncate the response and exclude states at and after the stop token.
+
+`steps` defaults to 8. `block_length=None` means one block. Otherwise,
+`max_new_tokens` must be a multiple of `block_length`, and `steps` must be at least
+the number of blocks. Each block gets `steps // blocks` passes. Unused remainder
+steps are discarded. Trace `model.generation_config` records `steps`, `blocks`,
+`forwards`, `shift`, and `sampler`; `forwards` excludes the final capture pass.
+Adapter metadata also reports `mean_predictive_entropy`, the mean entropy of the
+untempered distribution at each chosen position.
+
+`temperature=0` uses argmax. Positive temperatures sample from softmax(logits / T),
+using a Torch generator initialized by `seed=0`. `mask_token` defaults to the
+tokenizer's mask token; supply an existing token string if it has none. `dtype`
+defaults to bfloat16, as in `hf`. `forward_kwargs` goes to every forward call.
+See `DiffusionLMAdapter` for all configuration defaults.
+
+A custom `sampler="module:function"` is imported with the current directory on
+Python's import path. Its signature is:
+
+```python
+def sample(model, tokenizer, input_ids, attention_mask, *, prompt_length,
+           mask_id, max_new_tokens, steps, block_length, temperature, generator,
+           forward_kwargs, **sampler_kwargs):
+    # Return full-sequence token ids, optionally paired with an info dict.
+    ...
+```
+
+The returned ids must have the input shape and preserve the prompt. Custom
+samplers control their own shift behavior through `sampler_kwargs`. They can
+report `forwards` in their info dict; an unavailable count is recorded as null.
+Integer and Boolean command-line arguments retain their types, and a
+`module:function` value remains a string. Use the Python API for dictionary
+arguments such as `sampler_kwargs` and `forward_kwargs`.

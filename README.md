@@ -270,3 +270,5 @@ uv run --no-sync manyagents experiment=lm_eval agent=hf agent.config.model=Qwen/
 The runner saves native lm-eval results under `lm_eval/`, a `summary.json`, and
 judged traces under `traces/`. See [the Python API](docs/python-api.md#lm-eval-generation-bridge)
 for metric selection and the native command-line wrapper. Cluster launch and dashboards belong to Shop.
+
+The `dllm` adapter evaluates masked diffusion LMs through the lm-eval bridge; see [Diffusion LMs](docs/python-api.md#diffusion-lms).

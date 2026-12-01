@@ -9,6 +9,7 @@ from .mock_adapter import MockAdapter
 from .claude_adapter import ClaudeAdapter
 from .openai_adapter import OpenAIAdapter, OllamaAdapter
 from .hf_adapter import HFAdapter
+from .dllm_adapter import DiffusionLMAdapter
 from .vllm_adapter import VLLMAdapter
 from .cellforge_adapter import CellForgeAdapter
 from .kosmos_adapter import KosmosAdapter
@@ -23,6 +24,7 @@ ADAPTER_REGISTRY = {
     "openai": OpenAIAdapter,
     "ollama": OllamaAdapter,  # OpenAI-compatible local server (laptop dev, no GPU)
     "hf": HFAdapter,
+    "dllm": DiffusionLMAdapter,
     "local_llm": HFAdapter,  # backward compat alias
     "vllm": VLLMAdapter,
     "cellforge": CellForgeAdapter,
@@ -55,6 +57,7 @@ __all__ = [
     "OpenAIAdapter",
     "OllamaAdapter",
     "HFAdapter",
+    "DiffusionLMAdapter",
     "VLLMAdapter",
     "LocalLLMAdapter",
     "CellForgeAdapter",

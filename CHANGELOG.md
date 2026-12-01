@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add the `dllm` adapter with confidence diffusion decoding, block schedules, custom samplers, and final hidden-state traces for lm-eval. Honor configured generation lengths when tasks omit a limit, and resolve explicitly supplied bundled task paths.
+
 - Add an optional lm-eval generation bridge and binary answer judge, native evaluation outputs, judged traces, and a Hydra experiment with a local mock wiring check.
 - Share trace validation between extraction and benchmark evaluation. Adapter failures and unavailable scores remain errors or null values.
 - Provide a module wrapper for native lm-eval commands because version 0.4.13 does not load third-party model entry points or plugins.
