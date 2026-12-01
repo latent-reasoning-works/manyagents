@@ -13,6 +13,7 @@ import random
 import time
 from typing import Any, Dict
 
+from manyagents.stopping import truncate_stops
 from manyagents.adapters.base import AgentAdapter
 
 
@@ -34,7 +35,7 @@ class MockAdapter(AgentAdapter):
         self,
         task_config: Dict[str, Any],
         input_files: Dict[str, Any],
-        input_data: Any = None
+        input_data: Any = None,
     ) -> Dict[str, Any]:
         """Generate a mock response."""
         delay = task_config.get("delay", 0.1)
@@ -51,7 +52,7 @@ class MockAdapter(AgentAdapter):
                 "success": False,
                 "summary": "Simulated failure (mock adapter)",
                 "output_files": {},
-                "metadata": {"mock": True, "simulated_failure": True}
+                "metadata": {"mock": True, "simulated_failure": True},
             }
 
         # Generate response
@@ -63,21 +64,23 @@ class MockAdapter(AgentAdapter):
             response = f"""Based on your data description, I would recommend the following analysis methods:
 
 1. **{mock_methods[0].upper()}** - This is an excellent choice for your data structure.
-2. **{mock_methods[1].upper() if len(mock_methods) > 1 else 'PCA'}** - For dimensionality reduction and visualization.
-3. **{mock_methods[2].upper() if len(mock_methods) > 2 else 'TSNE'}** - As an alternative visualization approach.
+2. **{mock_methods[1].upper() if len(mock_methods) > 1 else "PCA"}** - For dimensionality reduction and visualization.
+3. **{mock_methods[2].upper() if len(mock_methods) > 2 else "TSNE"}** - As an alternative visualization approach.
 
 These methods are well-suited for analyzing the patterns in your dataset.
 Mock adapter response (prompt length: {len(prompt)} chars).
 """
 
+        response, stopped = truncate_stops(response, task_config.get("stop"))
         return {
             "success": True,
             "summary": f"Mock response generated ({len(response)} chars)",
             "output_files": self.save_response(response),
             "metadata": {
+                "finish_reason": "stop" if stopped else None,
                 "mock": True,
                 "prompt_length": len(prompt),
                 "methods_mentioned": mock_methods,
-                "model": "mock-v1"
-            }
+                "model": "mock-v1",
+            },
         }

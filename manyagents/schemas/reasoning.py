@@ -31,25 +31,29 @@ from typing import Any, Iterator, Optional
 # Enums
 # ---------------------------------------------------------------------------
 
+
 class ModelBackend(str, Enum):
     """Which inference backend produced this trace."""
-    LOCAL = "local"            # HF transformers (OLMo, LLaMA, etc.)
-    ANTHROPIC = "anthropic"    # Claude API
-    OPENAI = "openai"          # OpenAI API
-    VLLM = "vllm"             # vLLM server
+
+    LOCAL = "local"  # HF transformers (OLMo, LLaMA, etc.)
+    ANTHROPIC = "anthropic"  # Claude API
+    OPENAI = "openai"  # OpenAI API
+    VLLM = "vllm"  # vLLM server
 
 
 class StepKind(str, Enum):
     """What kind of reasoning step this is."""
-    THINKING = "thinking"          # internal CoT / Claude extended thinking
-    OUTPUT = "output"              # final answer text
-    TOOL_CALL = "tool_call"        # agent tool invocation
-    TOOL_RESULT = "tool_result"    # tool response
+
+    THINKING = "thinking"  # internal CoT / Claude extended thinking
+    OUTPUT = "output"  # final answer text
+    TOOL_CALL = "tool_call"  # agent tool invocation
+    TOOL_RESULT = "tool_result"  # tool response
 
 
 # ---------------------------------------------------------------------------
 # Schema components — one class per distinct concern
 # ---------------------------------------------------------------------------
+
 
 @dataclass
 class ModelInfo:
@@ -58,10 +62,11 @@ class ModelInfo:
     Reused across all traces in a run. Carries the cluster weights path
     for local models and the generation config for reproducibility.
     """
-    name: str                                    # "olmo-7b", "claude-sonnet-4-5-20250929"
+
+    name: str  # "olmo-7b", "claude-sonnet-4-5-20250929"
     backend: ModelBackend
-    path: Optional[str] = None                   # local weights path on cluster
-    revision: Optional[str] = None               # checkpoint sha / API model version
+    path: Optional[str] = None  # local weights path on cluster
+    revision: Optional[str] = None  # checkpoint sha / API model version
     generation_config: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -83,12 +88,13 @@ class TaskInfo:
     This is the experiment's independent variable — varies per trace.
     The domain and logic_type labels are used for clustering/evaluation.
     """
-    dataset: str                                 # "gsm8k", "math", "arc", "custom_logic"
-    task_id: str                                 # unique within dataset
-    prompt: str                                  # the full prompt sent to the model
+
+    dataset: str  # "gsm8k", "math", "arc", "custom_logic"
+    task_id: str  # unique within dataset
+    prompt: str  # the full prompt sent to the model
     expected_answer: Optional[str] = None
-    domain: Optional[str] = None                 # "math", "code", "science", "logic"
-    logic_type: Optional[str] = None             # "deduction", "induction", "abduction"
+    domain: Optional[str] = None  # "math", "code", "science", "logic"
+    logic_type: Optional[str] = None  # "deduction", "induction", "abduction"
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -111,6 +117,7 @@ class ReasoningStep:
     For local models: hidden states live in a companion .npz file.
     The has_hidden_states flag indicates whether tensor data exists.
     """
+
     index: int
     text: str
     kind: StepKind = StepKind.THINKING
@@ -134,6 +141,7 @@ class ReasoningStep:
 # Top-level trace — outcome and token usage are flat fields
 # ---------------------------------------------------------------------------
 
+
 @dataclass
 class ReasoningTrace:
     """A single reasoning trace from one model on one task.
@@ -143,22 +151,25 @@ class ReasoningTrace:
 
     Geometry (velocity, curvature) is NOT stored here — that's downstream output.
     """
+
     trace_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
-    model: ModelInfo = field(default_factory=lambda: ModelInfo("unknown", ModelBackend.LOCAL))
+    model: ModelInfo = field(
+        default_factory=lambda: ModelInfo("unknown", ModelBackend.LOCAL)
+    )
     task: TaskInfo = field(default_factory=lambda: TaskInfo("unknown", "unknown", ""))
     steps: list[ReasoningStep] = field(default_factory=list)
     response_text: str = ""
 
     # Outcome — flat, no wrapper
     success: Optional[bool] = None
-    judge: str = "none"                          # "self", "exact_match", "human", "none"
+    judge: str = "none"  # "self", "exact_match", "human", "none", "lm-eval:<task>:<metric>,<filter>"
     answer_extracted: Optional[str] = None
     score: Optional[float] = None
 
     # Token usage — flat, no wrapper
     input_tokens: int = 0
     output_tokens: int = 0
-    thinking_tokens: Optional[int] = None        # Anthropic extended thinking
+    thinking_tokens: Optional[int] = None  # Anthropic extended thinking
     total_tokens: int = 0
 
     # Timing
@@ -227,6 +238,7 @@ class ReasoningTrace:
 # Adapter response → ReasoningTrace converters
 # ---------------------------------------------------------------------------
 
+
 def steps_from_anthropic_response(response: Any) -> list[ReasoningStep]:
     """Parse an Anthropic Messages API response into ReasoningSteps.
 
@@ -253,11 +265,13 @@ def steps_from_anthropic_response(response: Any) -> list[ReasoningStep]:
         elif btype == "tool_use":
             name = block.name if hasattr(block, "name") else block["name"]
             inp = block.input if hasattr(block, "input") else block["input"]
-            steps.append(ReasoningStep(
-                index=idx,
-                text=json.dumps({"tool": name, "input": inp}),
-                kind=StepKind.TOOL_CALL,
-            ))
+            steps.append(
+                ReasoningStep(
+                    index=idx,
+                    text=json.dumps({"tool": name, "input": inp}),
+                    kind=StepKind.TOOL_CALL,
+                )
+            )
             idx += 1
 
     return steps
@@ -292,6 +306,7 @@ def trace_from_anthropic(
 # ---------------------------------------------------------------------------
 # TraceStore: JSONL metadata + companion tensor directory
 # ---------------------------------------------------------------------------
+
 
 class TraceStore:
     """Batch read/write for reasoning traces.
@@ -341,6 +356,7 @@ class TraceStore:
         if hidden_states is not None:
             try:
                 import numpy as np
+
                 np.savez_compressed(
                     self._tensor_dir / f"{trace.trace_id}.npz",
                     **hidden_states,
@@ -376,6 +392,7 @@ class TraceStore:
             return None
         try:
             import numpy as np
+
             return dict(np.load(npz_path, allow_pickle=False))
         except ImportError:
             return None

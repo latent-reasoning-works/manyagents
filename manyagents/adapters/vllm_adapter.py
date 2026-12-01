@@ -113,8 +113,11 @@ class VLLMAdapter(AgentAdapter):
 
         try:
             model_path = inference.resolve_model_path(
-                model_name, task_config.get("available_models"),
+                model_name,
+                task_config.get("available_models"),
             )
+
+            generation_metadata = {}
 
             def _run_inference():
                 engine = inference.get_vllm_engine(model_path, **engine_kwargs)
@@ -122,7 +125,8 @@ class VLLMAdapter(AgentAdapter):
                 if build_trace or capture_hidden_states:
                     # HF model (on GPU) supplies the hidden-state forward pass.
                     hf_model, tokenizer, _ = inference.get_model(
-                        model_path, device_map=self.device_map,
+                        model_path,
+                        device_map=self.device_map,
                     )
                     from manyagents.schemas.reasoning import TaskInfo
 
@@ -135,7 +139,8 @@ class VLLMAdapter(AgentAdapter):
                         logic_type=task_config.get("logic_type"),
                     )
                     trace, hidden_states = inference.extract_trace(
-                        hf_model, tokenizer,
+                        hf_model,
+                        tokenizer,
                         prompt=task_config["prompt"],
                         task=task,
                         model_name=model_name,
@@ -151,6 +156,9 @@ class VLLMAdapter(AgentAdapter):
                         layers=layers,
                         step_delimiter=step_delimiter,
                         segmentation=segmentation,
+                        stop=task_config.get("stop"),
+                        metadata=generation_metadata,
+                        prompt_format=task_config.get("prompt_format"),
                     )
                     return {
                         "text": trace.response_text,
@@ -161,7 +169,10 @@ class VLLMAdapter(AgentAdapter):
                     # Pure generation — no HF model needed; vLLM owns the tokenizer.
                     tokenizer = engine.get_tokenizer()
                     formatted = inference.build_prompt(
-                        tokenizer, task_config["prompt"], system_prompt,
+                        tokenizer,
+                        task_config["prompt"],
+                        system_prompt,
+                        task_config.get("prompt_format"),
                     )
                     out = inference.vllm_generate(
                         formatted,
@@ -174,6 +185,7 @@ class VLLMAdapter(AgentAdapter):
                         stop=stop,
                         sampling_overrides=sampling_overrides,
                     )[0]
+                    generation_metadata["finish_reason"] = out.get("finish_reason")
                     return {"text": out["text"], "trace": None, "hidden_states": None}
 
             start_time = time.time()
@@ -184,7 +196,9 @@ class VLLMAdapter(AgentAdapter):
             log.info(f"vLLM inference completed in {response_time:.2f}s")
 
             unique_id = uuid.uuid4().hex[:8]
-            output_files: Dict[str, Any] = self.save_response(content, f"response_{unique_id}.txt")
+            output_files: Dict[str, Any] = self.save_response(
+                content, f"response_{unique_id}.txt"
+            )
 
             if result["hidden_states"] is not None:
                 npz_path = self.output_dir / f"hidden_states_{unique_id}.npz"
@@ -200,6 +214,8 @@ class VLLMAdapter(AgentAdapter):
                 summary=f"vLLM inference completed. Response: {truncate_string(content, 100)}",
                 output_files=output_files,
                 metadata={
+                    "finish_reason": None,
+                    **generation_metadata,
                     "model": model_name,
                     "model_path": model_path,
                     "backend": "vllm",

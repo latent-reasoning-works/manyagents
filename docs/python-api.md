@@ -57,3 +57,130 @@ Built-in text adapters return a `pathlib.Path` at `raw_response`; the evaluator 
 ## DR workflows
 
 `manyagents.workflows.sequence.execute_sequence(workflow, dataset)` chains manylatents algorithms and records a `GVector` (β₀, β₁, participation ratio, local intrinsic dimension) after every step as a `TransformationTrajectory`. Needs `traces`; unavailable measurements have named outcomes, while fixed GVector numeric fields contain zero padding. Read through `gvector.metric_value(name)` to check validity; it raises for failed, unrequested, or unknown measurements.
+
+## lm-eval generation bridge
+
+`ManyAgentsLM` adapts a manyagents text adapter to lm-evaluation-harness 0.4.13.
+Import it explicitly from `manyagents.lm_eval_bridge`. The core package does not
+import lm-eval. A missing dependency raises an error naming `manyagents[lm-eval]`.
+
+```python
+from manyagents.lm_eval_bridge import run_lm_eval
+
+summary = run_lm_eval(
+    "hf",
+    {"model": "Qwen/Qwen2.5-0.5B", "capture_hidden_states": True},
+    tasks=["gsm8k"],
+    output_dir="outputs/gsm8k",
+    limit=5,
+    seed=0,
+)
+```
+
+`run_lm_eval` accepts `num_fewshot`, `include_path` for local task YAML files, and
+`judge_metric`. The latter is `"metric,filter"` or a mapping from task names to
+that string. Its default is each task's first per-sample metric and first filter
+in lm-eval order. Every selected per-sample value must be exactly 0 or 1.
+Missing values and fractional values raise errors; they are never rounded.
+A filtered sample score applies to each repeat that contributed to that sample.
+
+Native `EvaluationTracker` writes `lm_eval/<model>/results_<timestamp>.json` and
+`samples_<task>_<timestamp>.jsonl`. `summary.json` contains a `tasks` mapping with
+metric values, their reported standard errors, sample counts, and trace counts
+`success`, `failure`, `unjudged`, and `traces_failed`. Unavailable values are null.
+Sample counts count documents for the selected filter; trace counts include repeats.
+The trace judge is `lm-eval:<task>:<metric>,<filter>`. Records without a matching
+sample remain unjudged. A count mismatch raises before any traces are stored.
+Invalid trace artifacts count as `traces_failed`; shared validation rejects
+nonfinite tensors and tensors with fewer than two reasoning steps.
+Use a fresh output directory for each evaluation.
+
+The adapter receives the complete lm-eval context as its prompt.
+`max_gen_toks` maps to `max_new_tokens`, and `temperature` overrides the adapter
+setting. Stop strings truncate the scored response at the earliest occurrence.
+Collected records preserve the raw response, adapter metadata, and artifact paths.
+The trace retains the adapter's complete response and captured states; its judge
+scores the stopped response after lm-eval filtering. Adapter errors raise with
+the task and document identifier. Compute adapters are refused. Both likelihood
+methods raise because API backends expose no log-likelihoods.
+Calls work both from synchronous code and from an active event loop.
+
+This installed lm-eval version does not discover third-party entry points and
+has no `--plugins` option. Importing the bridge registers the `manyagents` model.
+The module wrapper registers it before delegating to the native command-line
+interface. Direct `lm-eval run --model manyagents` cannot discover it in this version.
+
+On a laptop or compute node with the selected model available:
+
+```bash
+uv run --no-sync python -m manyagents.lm_eval_bridge run --model manyagents --model_args adapter=hf,model=Qwen/Qwen2.5-0.5B --tasks gsm8k --limit 5 --output_path outputs/native --log_samples
+```
+
+The module wrapper writes native outputs only. Use `run_lm_eval` or Hydra
+`experiment=lm_eval` to also persist judged traces and the manyagents summary.
+The bare Hydra experiment uses mock responses and a bundled local task. It checks
+wiring only and is not a benchmark. Cluster launch and dashboards belong to Shop.
+
+
+Text adapters accept task-config `stop`, a list of stop strings. The lm-eval
+bridge forwards each request's `until` as `stop` and `max_gen_toks` as
+`max_new_tokens`. HF checks only generated text and removes the stop string
+before building a trace. A stop that starts inside a token removes that whole
+token and its hidden state. Trace token counts use the kept generated tokens.
+Without `stop`, generation retains its previous behavior.
+
+OpenAI and Ollama's OpenAI-compatible interface receive the first four stop
+strings. Anthropic receives the first 8191. Adapter metadata records
+`stop_sequences_sent`, `stop_sequences_omitted`, and `stop_limit_exceeded`.
+vLLM receives the stop list on both generation and trace paths.
+`finish_reason` is `stop`, `length`, or `eos` when known, and `null` otherwise.
+OpenAI's `stop` response does not distinguish a stop sequence from a natural end.
+
+Bridge response records contain `raw_text`, `scored_text`, `adapter_stopped`,
+and `bridge_truncated`. If the bridge must truncate a response, its trace is
+stored with `success=None` and `judge="none"`. The task summary counts it as
+`unjudged` with reason `bridge_truncated_response` in `unjudged_reasons`.
+
+### lm-eval prompt and decoding parity
+
+The bridge passes lm-eval's complete context with `prompt_format: raw` to HF and
+vLLM. Neither adapter adds a system prompt or chat wrapper in this mode. Adapter
+behavior outside the bridge is unchanged. A bridge `system_prompt` raises an
+error: use lm-eval's `system_instruction` instead. `ManyAgentsLM` supports
+`simple_evaluate(apply_chat_template=True)` with a local tokenizer. A tokenizer
+without a chat template raises `ValueError` describing the missing chat template;
+install an appropriate template on the tokenizer before requesting chat formatting.
+The resulting formatted string still reaches the adapter as raw text.
+
+Anthropic, OpenAI chat, and Ollama chat receive the context as one user message.
+Their response records and summary use `prompt_format: chat_single_user`.
+Their summary explicitly states that these numbers are not comparable with
+completion-format lm-eval numbers. Saved native sample records include
+`prompt_format` and `adapter_metadata` for each repeat.
+
+HF raw mode follows HFLM's causal generation policy: 256 generated tokens by
+default, normalized sampling options, tokenizer-default special tokens unless
+the prompt already starts with its beginning-of-sequence token, and left
+truncation to the model context limit minus the requested generation length.
+Decoding skips special tokens, preserves whitespace, and cuts decoded stop
+strings. Hidden states include only retained generated tokens. A stop inside a
+token can leave a partial token in the scored text; that token's state is excluded.
+
+Remaining differences: the bridge's loader defaults to bfloat16, while native
+HFLM uses automatic dtype selection. Set dtype explicitly for comparison; actual
+HF dtype is recorded in response metadata and the summary. The bridge processes
+one request at a time; batching can change numerical results. The bridge supports
+causal HF generation, not HFLM's seq2seq, mixed-precision autocast, or thinking-token
+postprocessing options. It does not expose HFLM's explicit context-length or
+beginning-of-sequence overrides. vLLM and remote providers have their own decoding
+implementations; raw formatting alone does not certify identical decoding.
+
+For a comparison on a laptop with a cached model and task, run:
+
+```bash
+uv run --no-sync python scripts/lm_eval_parity.py --model sshleifer/tiny-gpt2 --task gsm8k --limit 5
+```
+
+This offline script uses the same loaded weights, dtype, tokenizer, and device
+for both paths. It prints each document's text equality and scores and exits
+nonzero if either differs. `--apply-chat-template` tests chat formatting.

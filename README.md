@@ -248,3 +248,25 @@ If manyagents was useful in your research, a citation goes a long way:
 <p align="center">
 <sub>Apache-2.0 License &middot; <a href="https://github.com/latent-reasoning-works">Latent Reasoning Works</a></sub>
 </p>
+
+### Generation benchmarks with lm-eval
+
+The optional `manyagents[lm-eval]` extra connects text adapters to generation tasks
+from lm-evaluation-harness 0.4.13. Bare `experiment=lm_eval` runs a bundled local
+mock wiring check, not a benchmark. No model downloads or credentials are needed.
+
+On a laptop with the extra installed:
+
+```bash
+uv run --no-sync manyagents experiment=lm_eval
+```
+
+On a compute node with the model available:
+
+```bash
+uv run --no-sync manyagents experiment=lm_eval agent=hf agent.config.model=Qwen/Qwen2.5-0.5B 'lm_eval.tasks=[gsm8k]' lm_eval.limit=5 agent.config.capture_hidden_states=true
+```
+
+The runner saves native lm-eval results under `lm_eval/`, a `summary.json`, and
+judged traces under `traces/`. See [the Python API](docs/python-api.md#lm-eval-generation-bridge)
+for metric selection and the native command-line wrapper. Cluster launch and dashboards belong to Shop.

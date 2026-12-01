@@ -13,6 +13,12 @@ import re
 import time
 from typing import TYPE_CHECKING
 
+from manyagents.stopping import (
+    stopping_criteria,
+    finish_generation,
+    normalize_finish_reason,
+)
+
 import numpy as np
 
 if TYPE_CHECKING:
@@ -43,7 +49,9 @@ def get_model(model: str, dtype=None, device_map: str = "auto"):
     model_path = resolve_model_path(model)
     if model_path not in _model_cache:
         log.info(f"Cache miss for '{model}' -> loading from {model_path}")
-        _model_cache[model_path] = load_model(model_path, dtype=dtype, device_map=device_map)
+        _model_cache[model_path] = load_model(
+            model_path, dtype=dtype, device_map=device_map
+        )
     else:
         log.debug(f"Cache hit for '{model}' ({model_path})")
     return _model_cache[model_path]
@@ -55,6 +63,7 @@ def clear_model_cache():
     _vllm_cache.clear()
     try:
         import torch
+
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
     except ImportError:
@@ -161,8 +170,10 @@ def get_vllm_engine(
 # Model resolution
 # ---------------------------------------------------------------------------
 
+
 def resolve_model_path(
-    model_name: str, available_models: Mapping[str, str] | None = None,
+    model_name: str,
+    available_models: Mapping[str, str] | None = None,
 ) -> str:
     """Resolve a short model name to a filesystem path or HF Hub ID.
 
@@ -217,6 +228,7 @@ def load_model(
     value is ``None`` when manylatents is unavailable.
     """
     import torch
+
     if dtype is None:
         dtype = torch.bfloat16
 
@@ -226,10 +238,13 @@ def load_model(
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         tokenizer = AutoTokenizer.from_pretrained(
-            model_path, trust_remote_code=trust_remote_code,
+            model_path,
+            trust_remote_code=trust_remote_code,
         )
         model = AutoModelForCausalLM.from_pretrained(
-            model_path, torch_dtype=dtype, device_map=device_map,
+            model_path,
+            torch_dtype=dtype,
+            device_map=device_map,
             trust_remote_code=trust_remote_code,
             attn_implementation=attn_implementation,
         ).eval()
@@ -259,10 +274,13 @@ def build_prompt(
     tokenizer,
     prompt: str,
     system_prompt: str | None = None,
+    prompt_format: str | None = None,
 ) -> str:
     """Build a chat-formatted prompt via ``tokenizer.apply_chat_template``
     with a plain-text fallback.
     """
+    if prompt_format == "raw":
+        return prompt
     messages: list[dict[str, str]] = []
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
@@ -331,31 +349,109 @@ def resolve_layer_specs(
 # ---------------------------------------------------------------------------
 
 
+def _generation_inputs(model, tokenizer, prompt, max_new_tokens, prompt_format):
+    """Encode raw completion prompts using HFLM's causal context policy."""
+    kwargs = {}
+    if prompt_format == "raw":
+        bos = getattr(tokenizer, "bos_token", None)
+        if bos and prompt.startswith(bos):
+            kwargs["add_special_tokens"] = False
+    inputs = tokenizer(prompt, return_tensors="pt", **kwargs)
+    if prompt_format == "raw":
+        # Mirror HFLM resolve_max_length without making lm-eval a core dependency.
+        config = getattr(model.config, "text_config", None) or model.config
+        max_length = next(
+            (
+                getattr(config, name)
+                for name in ("n_positions", "max_position_embeddings", "n_ctx")
+                if getattr(config, name, None) is not None
+            ),
+            getattr(tokenizer, "model_max_length", None),
+        )
+        if max_length is None or max_length == int(1e30):
+            max_length = 2048
+        limit = int(max_length) - max_new_tokens
+        if limit <= 0:
+            raise ValueError(
+                "max_gen_toks must be less than the model maximum sequence length"
+            )
+        inputs = {key: value[:, -limit:] for key, value in inputs.items()}
+    return {key: value.to(model.device) for key, value in inputs.items()}
+
+
+def _generation_options(tokenizer, temperature, prompt_format, generation_kwargs):
+    options = dict(
+        temperature=temperature if temperature > 0 else None,
+        do_sample=temperature > 0,
+        pad_token_id=tokenizer.eos_token_id,
+    )
+    if prompt_format == "raw":
+        options.update(generation_kwargs or {})
+        pad_token_id = getattr(tokenizer, "pad_token_id", None)
+        options["pad_token_id"] = (
+            tokenizer.eos_token_id if pad_token_id is None else pad_token_id
+        )
+        options["use_cache"] = True
+        if options.get("do_sample") is False or temperature == 0:
+            options["do_sample"] = False
+            options.pop("temperature", None)
+    return options
+
+
+def _generation_text(tokenizer, original_ids, kept_ids, stop, prompt_format):
+    if prompt_format == "raw":
+        from manyagents.stopping import truncate_stops
+
+        # HFLM decodes before cutting strings, including stops inside a token.
+        return truncate_stops(
+            tokenizer.decode(original_ids, skip_special_tokens=True), stop
+        )[0]
+    text = tokenizer.decode(kept_ids, skip_special_tokens=True)
+    return text if stop else text.strip()
+
+
 def generate(
     model: nn.Module,
     tokenizer,
     prompt: str,
     max_new_tokens: int = 512,
     temperature: float = 0.7,
+    stop: list[str] | None = None,
+    metadata: dict | None = None,
+    prompt_format: str | None = None,
+    generation_kwargs: dict | None = None,
 ) -> str:
     """Plain text generation.  Returns the decoded response string."""
     import torch
 
-    inputs = tokenizer(prompt, return_tensors="pt")
+    inputs = _generation_inputs(model, tokenizer, prompt, max_new_tokens, prompt_format)
     inputs = {k: v.to(model.device) for k, v in inputs.items()}
 
-    do_sample = temperature > 0
+    input_length = inputs["input_ids"].shape[1]
+    stop_kwargs = (
+        {"stopping_criteria": stopping_criteria(tokenizer, input_length, stop)}
+        if stop
+        else {}
+    )
     with torch.no_grad():
         outputs = model.generate(
             **inputs,
+            **stop_kwargs,
             max_new_tokens=max_new_tokens,
-            temperature=temperature if do_sample else None,
-            do_sample=do_sample,
-            pad_token_id=tokenizer.eos_token_id,
+            **_generation_options(
+                tokenizer, temperature, prompt_format, generation_kwargs
+            ),
         )
 
     input_length = inputs["input_ids"].shape[1]
-    return tokenizer.decode(outputs[0][input_length:], skip_special_tokens=True).strip()
+    ids, reason = finish_generation(
+        model, tokenizer, outputs[0][input_length:], stop, max_new_tokens
+    )
+    if metadata is not None:
+        metadata.update(finish_reason=reason, output_tokens=len(ids))
+    return _generation_text(
+        tokenizer, outputs[0][input_length:], ids, stop, prompt_format
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -381,6 +477,7 @@ def generate_with_hooks(
         }
     """
     import torch
+
     try:
         from manylatents.lightning.hooks import ActivationExtractor
     except ImportError as e:
@@ -406,8 +503,7 @@ def generate_with_hooks(
 
     acts = extractor.get_activations()
     hidden_states_np = {
-        path: t.cpu().numpy().astype(np.float16)
-        for path, t in acts.items()
+        path: t.cpu().numpy().astype(np.float16) for path, t in acts.items()
     }
 
     input_length = inputs["input_ids"].shape[1]
@@ -429,6 +525,9 @@ def generate_with_hidden_states(
     temperature: float = 0.7,
     layers: list[int] | None = None,
     repetition_penalty: float = 1.0,
+    stop: list[str] | None = None,
+    prompt_format: str | None = None,
+    generation_kwargs: dict | None = None,
 ) -> dict:
     """Generate text and capture hidden states via HF ``output_hidden_states=True``.
 
@@ -449,27 +548,36 @@ def generate_with_hidden_states(
     """
     import torch
 
-    inputs = tokenizer(prompt, return_tensors="pt")
+    inputs = _generation_inputs(model, tokenizer, prompt, max_new_tokens, prompt_format)
     input_ids = inputs["input_ids"].to(model.device)
     input_length = input_ids.shape[1]
 
     n_layers = model.config.num_hidden_layers + 1  # +1 for embedding layer
 
     layer_indices = (
-        [layer % n_layers for layer in layers] if layers is not None else list(range(n_layers))
+        [layer % n_layers for layer in layers]
+        if layers is not None
+        else list(range(n_layers))
     )
 
-    do_sample = temperature > 0
+    stop_kwargs = (
+        {"stopping_criteria": stopping_criteria(tokenizer, input_length, stop)}
+        if stop
+        else {}
+    )
     start = time.time()
 
     with torch.no_grad():
         outputs = model.generate(
             input_ids,
+            **stop_kwargs,
             max_new_tokens=max_new_tokens,
-            temperature=temperature if do_sample else None,
-            do_sample=do_sample,
-            repetition_penalty=repetition_penalty,
-            pad_token_id=tokenizer.eos_token_id,
+            **{
+                "repetition_penalty": repetition_penalty,
+                **_generation_options(
+                    tokenizer, temperature, prompt_format, generation_kwargs
+                ),
+            },
             output_hidden_states=True,
             return_dict_in_generate=True,
         )
@@ -486,16 +594,25 @@ def generate_with_hidden_states(
             step_layers.append(h[0, -1, :].cpu().float().numpy())
         all_hidden_states.append(np.stack(step_layers))  # (n_selected, d_model)
 
-    token_hidden_states = np.stack(all_hidden_states)  # (n_new_tokens, n_selected, d_model)
+    token_hidden_states = np.stack(
+        all_hidden_states
+    )  # (n_new_tokens, n_selected, d_model)
 
     new_token_ids = outputs.sequences[0, input_length:]
-    text = tokenizer.decode(new_token_ids, skip_special_tokens=True).strip()
+    ids, reason = finish_generation(
+        model, tokenizer, new_token_ids, stop, max_new_tokens
+    )
+    text = _generation_text(tokenizer, new_token_ids, ids, stop, prompt_format)
+    token_hidden_states = token_hidden_states[: len(ids)]
 
     return {
         "text": text,
         "token_hidden_states": token_hidden_states,
         "input_length": input_length,
-        "n_new_tokens": len(all_hidden_states),
+        "n_new_tokens": len(ids),
+        "completion_token_ids": ids,
+        "stop_requested": bool(stop) or prompt_format == "raw",
+        "finish_reason": reason,
         "generation_time_ms": generation_time_ms,
         "layers_captured": layer_indices,
     }
@@ -587,14 +704,22 @@ def vllm_generate(
 
     if sampling_params is None:
         sampling_params = build_sampling_params(
-            max_new_tokens=max_new_tokens, temperature=temperature,
-            top_p=top_p, top_k=top_k, seed=seed, stop=stop,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            seed=seed,
+            stop=stop,
             overrides=sampling_overrides,
         )
     elif isinstance(sampling_params, dict):
         sampling_params = build_sampling_params(
-            max_new_tokens=max_new_tokens, temperature=temperature,
-            top_p=top_p, top_k=top_k, seed=seed, stop=stop,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            seed=seed,
+            stop=stop,
             overrides={**sampling_params, **(sampling_overrides or {})},
         )
 
@@ -610,15 +735,23 @@ def vllm_generate(
         out = ro.outputs[0]
         prompt_ids = list(ro.prompt_token_ids)
         completion_ids = list(out.token_ids)
-        results.append({
-            "text": out.text,
-            "prompt_token_ids": prompt_ids,
-            "completion_token_ids": completion_ids,
-            "input_length": len(prompt_ids),
-            "n_new_tokens": len(completion_ids),
-            "generation_time_ms": generation_time_ms,
-            "finish_reason": out.finish_reason,
-        })
+        results.append(
+            {
+                "text": out.text,
+                "prompt_token_ids": prompt_ids,
+                "completion_token_ids": completion_ids,
+                "input_length": len(prompt_ids),
+                "n_new_tokens": len(completion_ids),
+                "generation_time_ms": generation_time_ms,
+                "finish_reason": (
+                    "eos"
+                    if out.finish_reason == "stop"
+                    and hasattr(out, "stop_reason")
+                    and out.stop_reason is None
+                    else normalize_finish_reason(out.finish_reason)
+                ),
+            }
+        )
     return results
 
 
@@ -697,15 +830,19 @@ def forward_hidden_states(
 
     n_layers = model.config.num_hidden_layers + 1  # +1 for embedding layer
     layer_indices = (
-        [layer % n_layers for layer in layers] if layers is not None else list(range(n_layers))
+        [layer % n_layers for layer in layers]
+        if layers is not None
+        else list(range(n_layers))
     )
 
     prenorm_buf: dict = {}
     handle = None
     if capture_prenorm:
         norm = _final_norm_module(model)
+
         def _pre_hook(_module, args):  # args[0] = residual stream entering the norm
             prenorm_buf["x"] = args[0].detach()
+
         handle = norm.register_forward_pre_hook(_pre_hook)
 
     start = time.time()
@@ -731,7 +868,9 @@ def forward_hidden_states(
         token_hidden_states = np.stack(all_hidden_states)
     else:  # empty completion — keep the shape contract
         d_model = model.config.hidden_size
-        token_hidden_states = np.empty((0, len(layer_indices), d_model), dtype=np.float32)
+        token_hidden_states = np.empty(
+            (0, len(layer_indices), d_model), dtype=np.float32
+        )
 
     result = {
         "token_hidden_states": token_hidden_states.astype(np.float32),
@@ -743,7 +882,7 @@ def forward_hidden_states(
     if capture_prenorm:
         if "x" not in prenorm_buf:
             raise RuntimeError("pre-norm hook did not fire; check _final_norm_module")
-        pre = prenorm_buf["x"][0, input_length - 1:total - 1, :].cpu().float().numpy()
+        pre = prenorm_buf["x"][0, input_length - 1 : total - 1, :].cpu().float().numpy()
         result["prenorm_hidden_states"] = pre.astype(np.float32)  # (n_new, d_model)
     return result
 
@@ -813,7 +952,7 @@ def forward_recurrent_states(
         raise RuntimeError(f"step_module {step_module!r} did not fire during forward")
     steps = torch.stack(firings)  # (n_steps, T, d)
     # completion-aligned slice, then (position, step, d) to mirror token_hidden_states
-    sl = steps[:, input_length - 1:total - 1, :].permute(1, 0, 2).numpy()
+    sl = steps[:, input_length - 1 : total - 1, :].permute(1, 0, 2).numpy()
     return {
         "step_hidden_states": sl.astype(np.float32),
         "n_steps": int(len(firings)),
@@ -849,17 +988,20 @@ def forward_hidden_states_batched(
     totals = [len(s) for s in input_ids_batch]
     for i, (t, il) in enumerate(zip(totals, input_lengths)):
         if not 1 <= il <= t:
-            raise ValueError(
-                f"input_lengths[{i}] must be in [1, {t}] (got {il})")
+            raise ValueError(f"input_lengths[{i}] must be in [1, {t}] (got {il})")
 
     n_layers = model.config.num_hidden_layers + 1  # +1 for embedding layer
     layer_indices = (
-        [layer % n_layers for layer in layers] if layers is not None else list(range(n_layers))
+        [layer % n_layers for layer in layers]
+        if layers is not None
+        else list(range(n_layers))
     )
 
     max_len = max(totals)
     pad_id = getattr(getattr(model, "config", None), "pad_token_id", None) or 0
-    ids = torch.full((len(totals), max_len), pad_id, dtype=torch.long, device=model.device)
+    ids = torch.full(
+        (len(totals), max_len), pad_id, dtype=torch.long, device=model.device
+    )
     mask = torch.zeros((len(totals), max_len), dtype=torch.long, device=model.device)
     for b, seq in enumerate(input_ids_batch):
         ids[b, : totals[b]] = torch.tensor(seq, device=model.device)
@@ -930,12 +1072,14 @@ def segment_by_delimiter(
 
         token_start = steps[-1]["token_end"] if steps else 0
 
-        steps.append({
-            "text": stripped,
-            "token_start": token_start,
-            "token_end": len(prefix_tokens),
-            "kind": "thinking",
-        })
+        steps.append(
+            {
+                "text": stripped,
+                "token_start": token_start,
+                "token_end": len(prefix_tokens),
+                "kind": "thinking",
+            }
+        )
 
         char_pos += len(line) + len(delimiter)
 
@@ -976,10 +1120,17 @@ def segment_by_tags(
     if not match:
         # No tags — single output step
         all_tokens = tokenizer.encode(text, add_special_tokens=False)
-        return [{"text": text.strip(), "token_start": 0, "token_end": len(all_tokens), "kind": "output"}]
+        return [
+            {
+                "text": text.strip(),
+                "token_start": 0,
+                "token_end": len(all_tokens),
+                "kind": "output",
+            }
+        ]
 
     think_content = match.group(1)
-    after_think = text[match.end():].strip()
+    after_think = text[match.end() :].strip()
 
     # Split think content into sentences
     # First split on newlines, then on sentence boundaries within each line
@@ -1003,27 +1154,38 @@ def segment_by_tags(
             add_special_tokens=False,
         )
         token_start = steps[-1]["token_end"] if steps else 0
-        steps.append({
-            "text": part,
-            "token_start": token_start,
-            "token_end": len(prefix_tokens),
-            "kind": "thinking",
-        })
+        steps.append(
+            {
+                "text": part,
+                "token_start": token_start,
+                "token_end": len(prefix_tokens),
+                "kind": "thinking",
+            }
+        )
 
     # Output step: text after </think>
     if after_think:
         all_tokens = tokenizer.encode(text, add_special_tokens=False)
         token_start = steps[-1]["token_end"] if steps else 0
-        steps.append({
-            "text": after_think,
-            "token_start": token_start,
-            "token_end": len(all_tokens),
-            "kind": "output",
-        })
+        steps.append(
+            {
+                "text": after_think,
+                "token_start": token_start,
+                "token_end": len(all_tokens),
+                "kind": "output",
+            }
+        )
 
     if not steps:
         all_tokens = tokenizer.encode(text, add_special_tokens=False)
-        steps = [{"text": text.strip(), "token_start": 0, "token_end": len(all_tokens), "kind": "output"}]
+        steps = [
+            {
+                "text": text.strip(),
+                "token_start": 0,
+                "token_end": len(all_tokens),
+                "kind": "output",
+            }
+        ]
 
     return steps
 
@@ -1065,7 +1227,14 @@ def segment_by_velocity(
     n_tokens = min(len(token_ids), token_hidden_states.shape[0])
 
     if n_tokens < 2:
-        return [{"text": text.strip(), "token_start": 0, "token_end": n_tokens, "kind": "output"}]
+        return [
+            {
+                "text": text.strip(),
+                "token_start": 0,
+                "token_end": n_tokens,
+                "kind": "output",
+            }
+        ]
 
     # Extract the chosen layer's hidden states
     hs = token_hidden_states[:n_tokens, layer, :]  # (n_tokens, d_model)
@@ -1095,22 +1264,33 @@ def segment_by_velocity(
         end = boundaries[i + 1]
         if end - start < 1:
             continue
-        seg_text = tokenizer.decode(token_ids[start:end], skip_special_tokens=True).strip()
+        seg_text = tokenizer.decode(
+            token_ids[start:end], skip_special_tokens=True
+        ).strip()
         if not seg_text:
             continue
-        steps.append({
-            "text": seg_text,
-            "token_start": start,
-            "token_end": end,
-            "kind": "thinking",
-        })
+        steps.append(
+            {
+                "text": seg_text,
+                "token_start": start,
+                "token_end": end,
+                "kind": "thinking",
+            }
+        )
 
     # Last step is output
     if steps:
         steps[-1]["kind"] = "output"
 
     if not steps:
-        return [{"text": text.strip(), "token_start": 0, "token_end": n_tokens, "kind": "output"}]
+        return [
+            {
+                "text": text.strip(),
+                "token_start": 0,
+                "token_end": n_tokens,
+                "kind": "output",
+            }
+        ]
 
     return steps
 
@@ -1140,18 +1320,23 @@ def segment_hybrid(
     match = _THINK_RE.search(text)
     if not match:
         return segment_by_velocity(
-            text, tokenizer, token_hidden_states,
-            layer=layer, min_segment_tokens=min_segment_tokens,
+            text,
+            tokenizer,
+            token_hidden_states,
+            layer=layer,
+            min_segment_tokens=min_segment_tokens,
             prominence_factor=prominence_factor,
         )
 
-    after_think = text[match.end():].strip()
+    after_think = text[match.end() :].strip()
 
     # Tokenize full text to get token ranges
     full_tokens = tokenizer.encode(text, add_special_tokens=False)
-    think_start_text = text[:match.start()] + "<think>"
-    think_start_tokens = len(tokenizer.encode(think_start_text, add_special_tokens=False))
-    think_end_text = text[:match.end() - len("</think>")]
+    think_start_text = text[: match.start()] + "<think>"
+    think_start_tokens = len(
+        tokenizer.encode(think_start_text, add_special_tokens=False)
+    )
+    think_end_text = text[: match.end() - len("</think>")]
     think_end_tokens = len(tokenizer.encode(think_end_text, add_special_tokens=False))
 
     n_think_tokens = think_end_tokens - think_start_tokens
@@ -1192,28 +1377,41 @@ def segment_hybrid(
         end = boundaries[i + 1]
         if end - start < 1:
             continue
-        seg_text = tokenizer.decode(think_token_ids[start:end], skip_special_tokens=True).strip()
+        seg_text = tokenizer.decode(
+            think_token_ids[start:end], skip_special_tokens=True
+        ).strip()
         if not seg_text:
             continue
-        steps.append({
-            "text": seg_text,
-            "token_start": think_start_tokens + start,
-            "token_end": think_start_tokens + end,
-            "kind": "thinking",
-        })
+        steps.append(
+            {
+                "text": seg_text,
+                "token_start": think_start_tokens + start,
+                "token_end": think_start_tokens + end,
+                "kind": "thinking",
+            }
+        )
 
     # Output step: text after </think>
     if after_think:
-        steps.append({
-            "text": after_think,
-            "token_start": think_end_tokens,
-            "token_end": len(full_tokens),
-            "kind": "output",
-        })
+        steps.append(
+            {
+                "text": after_think,
+                "token_start": think_end_tokens,
+                "token_end": len(full_tokens),
+                "kind": "output",
+            }
+        )
 
     if not steps:
         all_tokens = tokenizer.encode(text, add_special_tokens=False)
-        return [{"text": text.strip(), "token_start": 0, "token_end": len(all_tokens), "kind": "output"}]
+        return [
+            {
+                "text": text.strip(),
+                "token_start": 0,
+                "token_end": len(all_tokens),
+                "kind": "output",
+            }
+        ]
 
     return steps
 
@@ -1250,16 +1448,22 @@ def segment(
         if token_hidden_states is None:
             raise ValueError("segment_by_velocity requires token_hidden_states")
         return segment_by_velocity(
-            text, tokenizer, token_hidden_states,
-            layer=layer, min_segment_tokens=min_segment_tokens,
+            text,
+            tokenizer,
+            token_hidden_states,
+            layer=layer,
+            min_segment_tokens=min_segment_tokens,
             prominence_factor=prominence_factor,
         )
     elif segmentation == "hybrid":
         if token_hidden_states is None:
             raise ValueError("segment_hybrid requires token_hidden_states")
         return segment_hybrid(
-            text, tokenizer, token_hidden_states,
-            layer=layer, min_segment_tokens=min_segment_tokens,
+            text,
+            tokenizer,
+            token_hidden_states,
+            layer=layer,
+            min_segment_tokens=min_segment_tokens,
             prominence_factor=prominence_factor,
         )
     else:
@@ -1336,7 +1540,11 @@ def build_reasoning_trace(
         A ReasoningTrace with properly typed steps.
     """
     from manyagents.schemas.reasoning import (
-        ModelBackend, ModelInfo, ReasoningStep, ReasoningTrace, StepKind,
+        ModelBackend,
+        ModelInfo,
+        ReasoningStep,
+        ReasoningTrace,
+        StepKind,
     )
 
     if backend is None:
@@ -1348,14 +1556,16 @@ def build_reasoning_trace(
             kind = StepKind(sd["kind"])
         else:
             kind = StepKind.OUTPUT if i == len(step_defs) - 1 else StepKind.THINKING
-        steps.append(ReasoningStep(
-            index=i,
-            text=sd["text"],
-            kind=kind,
-            token_count=sd["token_end"] - sd["token_start"],
-            has_hidden_states=True,
-            layers_captured=gen_metadata.get("layers_captured", []),
-        ))
+        steps.append(
+            ReasoningStep(
+                index=i,
+                text=sd["text"],
+                kind=kind,
+                token_count=sd["token_end"] - sd["token_start"],
+                has_hidden_states=True,
+                layers_captured=gen_metadata.get("layers_captured", []),
+            )
+        )
 
     return ReasoningTrace(
         model=ModelInfo(
@@ -1402,6 +1612,10 @@ def extract_trace(
     step_delimiter: str = "\n",
     segmentation: str = "delimiter",
     state_dtype: str = "float16",
+    stop: list[str] | None = None,
+    metadata: dict | None = None,
+    prompt_format: str | None = None,
+    generation_kwargs: dict | None = None,
 ) -> tuple["ReasoningTrace", dict[str, np.ndarray]]:
     """Full trace extraction pipeline: prompt -> generate -> segment -> pool -> trace.
 
@@ -1424,18 +1638,25 @@ def extract_trace(
     """
     from manyagents.schemas.reasoning import ModelBackend
 
-    formatted = build_prompt(tokenizer, prompt, system_prompt)
+    formatted = build_prompt(tokenizer, prompt, system_prompt, prompt_format)
     gen_config: dict = {"max_new_tokens": max_new_tokens, "temperature": temperature}
+    if stop:
+        gen_config["stop"] = list(stop)
     if repetition_penalty != 1.0:
         gen_config["repetition_penalty"] = repetition_penalty
 
     if backend == "hf":
         gen = generate_with_hidden_states(
-            model, tokenizer, formatted,
+            model,
+            tokenizer,
+            formatted,
             max_new_tokens=max_new_tokens,
             temperature=temperature,
             repetition_penalty=repetition_penalty,
             layers=layers,
+            stop=stop,
+            prompt_format=prompt_format,
+            generation_kwargs=generation_kwargs,
         )
         trace_backend = ModelBackend.LOCAL
     elif backend == "vllm":
@@ -1445,38 +1666,60 @@ def extract_trace(
             formatted,
             engine=vllm_engine,
             sampling_params=sampling_params,
+            stop=stop,
             max_new_tokens=max_new_tokens,
             temperature=temperature,
             top_p=top_p,
             top_k=top_k,
             sampling_overrides=(
                 {"repetition_penalty": repetition_penalty}
-                if repetition_penalty != 1.0 else None
+                if repetition_penalty != 1.0
+                else None
             ),
         )[0]
         full_ids = out["prompt_token_ids"] + out["completion_token_ids"]
         hs = forward_hidden_states(
-            model, full_ids, input_length=out["input_length"], layers=layers,
+            model,
+            full_ids,
+            input_length=out["input_length"],
+            layers=layers,
         )
-        gen = {**hs, "text": out["text"]}
+        gen = {**hs, "text": out["text"], "finish_reason": out.get("finish_reason")}
         gen["generation_time_ms"] = out["generation_time_ms"] + hs["generation_time_ms"]
         gen_config.update(top_p=top_p, top_k=top_k)
         trace_backend = ModelBackend.VLLM
     else:
         raise ValueError(f"Unknown backend '{backend}'. Choose 'hf' or 'vllm'.")
 
+    if metadata is not None:
+        metadata.update(
+            finish_reason=gen.get("finish_reason"), output_tokens=gen["n_new_tokens"]
+        )
     return _assemble_trace(
-        gen, tokenizer, task, model_name=model_name, model_path=model_path,
-        gen_config=gen_config, trace_backend=trace_backend,
-        segmentation=segmentation, step_delimiter=step_delimiter,
+        gen,
+        tokenizer,
+        task,
+        model_name=model_name,
+        model_path=model_path,
+        gen_config=gen_config,
+        trace_backend=trace_backend,
+        segmentation=segmentation,
+        step_delimiter=step_delimiter,
         state_dtype=state_dtype,
     )
 
 
 def _assemble_trace(
-    gen: dict, tokenizer, task: "TaskInfo", *,
-    model_name: str, model_path: str, gen_config: dict, trace_backend,
-    segmentation: str = "delimiter", step_delimiter: str = "\n",
+    gen: dict,
+    tokenizer,
+    task: "TaskInfo",
+    *,
+    model_name: str,
+    model_path: str,
+    gen_config: dict,
+    trace_backend,
+    segmentation: str = "delimiter",
+    step_delimiter: str = "\n",
     state_dtype: str = "float16",
 ) -> tuple["ReasoningTrace", dict[str, np.ndarray]]:
     """Segment -> pool -> build trace from a ``gen`` dict (text + token states).
@@ -1492,14 +1735,46 @@ def _assemble_trace(
         token_hidden_states=gen["token_hidden_states"],
     )
     if not step_defs:
-        step_defs = [{
-            "text": gen["text"],
-            "token_start": 0,
-            "token_end": gen["n_new_tokens"],
-            "kind": "output",
-        }]
+        step_defs = [
+            {
+                "text": gen["text"],
+                "token_start": 0,
+                "token_end": gen["n_new_tokens"],
+                "kind": "output",
+            }
+        ]
 
-    pooled = pool_hidden_states_per_step(gen["token_hidden_states"], step_defs)
+    if gen.get("stop_requested"):
+        ids = gen["completion_token_ids"]
+        boundaries = [
+            len(tokenizer.decode(ids[:i], skip_special_tokens=True))
+            for i in range(len(ids) + 1)
+        ]
+        aligned = []
+        cursor = 0
+        token_start = 0
+        for sd in step_defs:
+            found = gen["text"].find(sd["text"], cursor)
+            char_end = (found if found >= 0 else cursor) + len(sd["text"])
+            token_end = next(
+                (i for i, offset in enumerate(boundaries) if offset >= char_end),
+                len(ids),
+            )
+            if token_end > token_start:
+                aligned.append(
+                    {**sd, "token_start": token_start, "token_end": token_end}
+                )
+                token_start = token_end
+            cursor = char_end
+        if aligned:
+            aligned[-1]["token_end"] = len(ids)
+        step_defs = aligned
+
+    pooled = (
+        pool_hidden_states_per_step(gen["token_hidden_states"], step_defs)
+        if step_defs
+        else gen["token_hidden_states"][:0]
+    )
 
     trace = build_reasoning_trace(
         text=gen["text"],
@@ -1561,7 +1836,8 @@ def extract_traces_batch(
         raise ValueError("extract_traces_batch requires `vllm_engine`.")
     if len(prompts) != len(tasks):
         raise ValueError(
-            f"prompts ({len(prompts)}) and tasks ({len(tasks)}) must be the same length.")
+            f"prompts ({len(prompts)}) and tasks ({len(tasks)}) must be the same length."
+        )
     if not prompts:
         return []
 
@@ -1575,12 +1851,17 @@ def extract_traces_batch(
         top_k=top_k,
         sampling_overrides=(
             {"repetition_penalty": repetition_penalty}
-            if repetition_penalty != 1.0 else None
+            if repetition_penalty != 1.0
+            else None
         ),
     )
 
-    gen_config: dict = {"max_new_tokens": max_new_tokens, "temperature": temperature,
-                        "top_p": top_p, "top_k": top_k}
+    gen_config: dict = {
+        "max_new_tokens": max_new_tokens,
+        "temperature": temperature,
+        "top_p": top_p,
+        "top_k": top_k,
+    }
     if repetition_penalty != 1.0:
         gen_config["repetition_penalty"] = repetition_penalty
 
@@ -1588,14 +1869,25 @@ def extract_traces_batch(
     for out, task in zip(outs, tasks):
         full_ids = out["prompt_token_ids"] + out["completion_token_ids"]
         hs = forward_hidden_states(
-            model, full_ids, input_length=out["input_length"], layers=layers,
+            model,
+            full_ids,
+            input_length=out["input_length"],
+            layers=layers,
         )
         gen = {**hs, "text": out["text"]}
         gen["generation_time_ms"] = out["generation_time_ms"] + hs["generation_time_ms"]
-        results.append(_assemble_trace(
-            gen, tokenizer, task, model_name=model_name, model_path=model_path,
-            gen_config=dict(gen_config), trace_backend=ModelBackend.VLLM,
-            segmentation=segmentation, step_delimiter=step_delimiter,
-            state_dtype=state_dtype,
-        ))
+        results.append(
+            _assemble_trace(
+                gen,
+                tokenizer,
+                task,
+                model_name=model_name,
+                model_path=model_path,
+                gen_config=dict(gen_config),
+                trace_backend=ModelBackend.VLLM,
+                segmentation=segmentation,
+                step_delimiter=step_delimiter,
+                state_dtype=state_dtype,
+            )
+        )
     return results

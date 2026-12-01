@@ -6,12 +6,12 @@ manyAgents asks many language models which analysis fits a dataset's geometry, s
 
 ## What belongs here
 
-Adapters, orchestration, LLM metrics, reasoning trace capture, the tool-calling loop. Anything that coordinates external tools or models.
+Adapters, orchestration, LLM metrics, reasoning trace capture, the tool-calling loop, and the optional lm-eval generation bridge and answer judge. Anything that coordinates external tools or models.
 
 **Do NOT put here:**
 - Geometric metrics or DR algorithms (manyLatents)
 - Run orchestration, recipe/dataset catalogs, artifact stores (manyRuns)
-- Cluster configs, SLURM launchers (Shop)
+- Cluster configs, SLURM launchers, dashboards (Shop)
 
 ## The contract: failure never becomes a number
 
@@ -23,7 +23,7 @@ Every bug in this repo's development history is the same bug: something that cou
 - Adapters return `error_response(...)` on failure; a missing dependency is a failed `AdapterResult` naming the extra, not an import error. Text adapters put nonempty text at `output_files["raw_response"]`; the evaluator does not fall back to `summary`.
 - Compute/artifact adapters set `PRODUCES_TEXT_RESPONSE = False`; `run_experiment` refuses them before dispatch.
 - `GVector` numeric fields are schema padding; provenance lives in `measurements`. Read through `metric_value(name)`, which raises for failed/unrequested/unknown. Legacy records without `measurements` load as `unknown`, never certified.
-- Pooling rejects empty, reversed, or out-of-range token intervals with `ValueError`; hidden-state traces need at least two steps to persist. Generated traces are unjudged (`success=None`, `judge="none"`): there is no shipped answer judge.
+- Pooling rejects empty, reversed, or out-of-range token intervals with `ValueError`; hidden-state traces need at least two steps to persist. Generated traces are unjudged (`success=None`, `judge="none"`): the optional lm-eval bridge supplies an external answer judge for benchmark runs.
 - `SystemExit` propagates through `manyagents.api.run()`; `except Exception` does not catch it.
 
 Tests protect this by executing the *documented* commands, not workarounds: a green suite once coexisted with seven experiments broken by their own README commands. `tests/test_cli_commands.py` runs every shipped `experiment=<name>` bare, both mock quickstarts, and the `example:evaluation-sweep` marker block from **both** `README.md` and this file; `tests/test_trace_geometry_bridge.py` executes README's `example:trace-geometry` block. Edit those blocks knowing they run: exactly one fenced block per marker pair, bash continuations allowed, and the literal `<!-- example:NAME -->` string may appear nowhere else in the document, prose included, or extraction fails. Regression tests for the list above: `tests/test_fail_closed.py`, `test_experiment_exit.py`, `test_result_contract.py`, `test_gvector_contract.py`.
@@ -181,3 +181,7 @@ uv run --no-sync ruff check manyagents/ tests/ scripts/            # ruff select
 ```
 
 CI (`.github/workflows/ci.yml`) runs exactly these on locked core and `traces` installs. `uv run --no-sync pre-commit install` enables the same ruff hook locally.
+
+## lm-eval bridge
+
+`lm_eval_bridge.py` owns the optional generation bridge and per-sample binary judge. `experiment=lm_eval` defaults to a bundled local mock wiring check, not a benchmark. The core import path must not import lm-eval. Missing dependencies must name `manyagents[lm-eval]`. See `docs/python-api.md` for native command registration, metric selection, repeat semantics, and output files. `_load_validated_trace` in `experiment.py` is shared by both trace runners. Cluster launch and dashboards remain in Shop.

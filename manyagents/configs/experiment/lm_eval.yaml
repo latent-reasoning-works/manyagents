@@ -1,0 +1,19 @@
+# @package _global_
+# Local mock wiring check, not a benchmark. Requires manyagents[lm-eval].
+defaults:
+  - /agent: mock
+name: lm_eval
+lm_eval:
+  tasks: [manyagents_wiring]
+  limit: null
+  num_fewshot: null
+  seed: 0
+  include_path: null
+  judge_metric: null
+agent:
+  config:
+    capture_hidden_states: false
+    build_trace: false
+    layers: [-1]
+    segmentation: delimiter
+    system_prompt: null

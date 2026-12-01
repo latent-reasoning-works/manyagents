@@ -73,13 +73,27 @@ class HFAdapter(AgentAdapter):
 
         try:
             model_path = inference.resolve_model_path(
-                model_name, task_config.get("available_models"),
+                model_name,
+                task_config.get("available_models"),
             )
+
+            generation_metadata = {}
 
             def _run_inference():
                 model, tokenizer, _ = inference.get_model(
-                    model_path, device_map=self.device_map,
+                    model_path,
+                    device_map=self.device_map,
+                    dtype=task_config.get("dtype"),
                 )
+
+                generation_metadata["dtype"] = str(
+                    getattr(model, "dtype", task_config.get("dtype"))
+                )
+                if task_config.get("prompt_format") == "raw":
+                    eos = tokenizer.decode(
+                        [tokenizer.eos_token_id], skip_special_tokens=False
+                    )
+                    task_config["stop"] = list(task_config.get("stop") or []) + [eos]
 
                 if build_trace or capture_hidden_states:
                     from manyagents.schemas.reasoning import TaskInfo
@@ -93,7 +107,8 @@ class HFAdapter(AgentAdapter):
                         logic_type=task_config.get("logic_type"),
                     )
                     trace, hidden_states = inference.extract_trace(
-                        model, tokenizer,
+                        model,
+                        tokenizer,
                         prompt=task_config["prompt"],
                         task=task,
                         model_name=model_name,
@@ -104,6 +119,10 @@ class HFAdapter(AgentAdapter):
                         layers=layers,
                         step_delimiter=step_delimiter,
                         segmentation=segmentation,
+                        stop=task_config.get("stop"),
+                        metadata=generation_metadata,
+                        prompt_format=task_config.get("prompt_format"),
+                        generation_kwargs=task_config.get("generation_kwargs"),
                     )
                     return {
                         "text": trace.response_text,
@@ -112,12 +131,21 @@ class HFAdapter(AgentAdapter):
                     }
                 else:
                     formatted = inference.build_prompt(
-                        tokenizer, task_config["prompt"], system_prompt,
+                        tokenizer,
+                        task_config["prompt"],
+                        system_prompt,
+                        task_config.get("prompt_format"),
                     )
                     text = inference.generate(
-                        model, tokenizer, formatted,
+                        model,
+                        tokenizer,
+                        formatted,
                         max_new_tokens=max_new_tokens,
                         temperature=temperature,
+                        stop=task_config.get("stop"),
+                        metadata=generation_metadata,
+                        prompt_format=task_config.get("prompt_format"),
+                        generation_kwargs=task_config.get("generation_kwargs"),
                     )
                     return {"text": text, "trace": None, "hidden_states": None}
 
@@ -129,7 +157,9 @@ class HFAdapter(AgentAdapter):
             log.info(f"Inference completed in {response_time:.2f}s")
 
             unique_id = uuid.uuid4().hex[:8]
-            output_files: Dict[str, Any] = self.save_response(content, f"response_{unique_id}.txt")
+            output_files: Dict[str, Any] = self.save_response(
+                content, f"response_{unique_id}.txt"
+            )
 
             if result["hidden_states"] is not None:
                 npz_path = self.output_dir / f"hidden_states_{unique_id}.npz"
@@ -145,6 +175,8 @@ class HFAdapter(AgentAdapter):
                 summary=f"HF inference completed. Response: {truncate_string(content, 100)}",
                 output_files=output_files,
                 metadata={
+                    "finish_reason": None,
+                    **generation_metadata,
                     "model": model_name,
                     "model_path": model_path,
                     "response_time": response_time,

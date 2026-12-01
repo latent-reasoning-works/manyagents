@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add an optional lm-eval generation bridge and binary answer judge, native evaluation outputs, judged traces, and a Hydra experiment with a local mock wiring check.
+- Share trace validation between extraction and benchmark evaluation. Adapter failures and unavailable scores remain errors or null values.
+- Provide a module wrapper for native lm-eval commands because version 0.4.13 does not load third-party model entry points or plugins.
+
+## Unreleased
+
 - Relicensed from MIT to Apache-2.0. Releases up to and including 0.0.1 stay under MIT; NOTICE keeps the MIT notice.
 
 
